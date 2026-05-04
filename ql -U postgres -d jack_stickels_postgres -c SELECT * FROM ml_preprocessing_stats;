@@ -1,0 +1,5 @@
+ stat_id | multiplier_type | gpu_multiplier | training_attempts_count | pre_processing_level |        last_updated        
+---------+-----------------+----------------+-------------------------+----------------------+----------------------------
+       1 | LARS            |        7999.00 |                  797.00 |                   11 | 2026-05-02 18:13:51.147854
+(1 row)
+

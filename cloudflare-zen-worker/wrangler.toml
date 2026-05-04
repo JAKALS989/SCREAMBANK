@@ -1,0 +1,15 @@
+name = "zen-payment-worker"
+main = "src/index.js"
+compatibility_date = "2024-10-01"
+compatibility_flags = [ "nodejs_compat" ]
+
+[[kv_namespaces]]
+binding = "ZEN_KV"
+id = "your-kv-namespace-id" # From Cloudflare Dashboard
+
+[[r2_buckets]]
+binding = "JOBS_BUCKET"
+bucket_name = "your-r2-bucket-name"
+
+[[triggers]]
+crons = ["0 * * * *"]  # Hourly bonus notify jobs
