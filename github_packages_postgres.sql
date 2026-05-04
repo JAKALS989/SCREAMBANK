@@ -3,7 +3,7 @@
 -- Translated from provided Java-specification and configuration documentation
 
 -- REQUIRED DEPENDENCIES: pgcrypto (for handling authentication tokens and sensitive data)
--- CREATE EXTENSION IF NOT EXISTS "pgcrypto"; -- Removed for MSSQL compatibility
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- SCHEMA DEFINITIONS
 
@@ -90,121 +90,117 @@ CREATE TABLE IF NOT EXISTS cloudflare_worker_deployment (
 
 -- Function: authenticate_npm_registry
 -- Logic: Handles the authentication process as described in "Authenticating with a personal access token"
-CREATE FUNCTION authenticate_npm_registry(
-    @p_namespace NVARCHAR(MAX),
-    @p_token NVARCHAR(MAX)
-) RETURNS VOID
-AS
+CREATE OR REPLACE FUNCTION authenticate_npm_registry(
+    p_namespace TEXT,
+    p_token TEXT
+) RETURNS VOID AS $$
 BEGIN
-    -- In MSSQL, for upsert, use MERGE
-    MERGE npm_registry_config AS target
-    USING (SELECT @p_namespace AS namespace, 'https://npm.pkg.github.com' AS registry_url, @p_token AS auth_token) AS source
-    ON target.namespace = source.namespace AND target.registry_url = source.registry_url
-    WHEN MATCHED THEN
-        UPDATE SET auth_token = source.auth_token
-    WHEN NOT MATCHED THEN
-        INSERT (namespace, registry_url, auth_token)
-        VALUES (source.namespace, source.registry_url, source.auth_token);
+    INSERT INTO npm_registry_config (namespace, registry_url, auth_token)
+    VALUES (p_namespace, 'https://npm.pkg.github.com', p_token)
+    ON CONFLICT (namespace, registry_url) 
+    DO UPDATE SET auth_token = EXCLUDED.auth_token;
     
     -- COMMENT: Edit the ~/.npmrc file for your project to include the authToken
-    PRINT 'Authenticated to GitHub Packages for namespace ' + @p_namespace;
-END
+    RAISE NOTICE 'Authenticated to GitHub Packages for namespace %', p_namespace;
+END;
+$$ LANGUAGE plpgsql;
 
 -- Function: publish_npm_package
 -- Logic: Implementation of "Publishing a package" using local configuration
-CREATE FUNCTION publish_npm_package(
-    @p_scope NVARCHAR(MAX),
-    @p_name NVARCHAR(MAX),
-    @p_repo_url NVARCHAR(MAX),
-    @p_size_mb INT
-) RETURNS NVARCHAR(MAX)
-AS
+CREATE OR REPLACE FUNCTION publish_npm_package(
+    p_scope TEXT,
+    p_name TEXT,
+    p_repo_url TEXT,
+    p_size_mb INTEGER
+) RETURNS TEXT AS $$
+DECLARE
+    v_package_full_name TEXT;
 BEGIN
-    DECLARE @v_package_full_name NVARCHAR(MAX);
     -- Validating constraints: lowercase only
-    IF @p_scope != LOWER(@p_scope) OR @p_name != LOWER(@p_name)
-    BEGIN
-        THROW 50000, 'Package names and scopes must only use lowercase letters.', 1;
-    END
+    IF p_scope != lower(p_scope) OR p_name != lower(p_name) THEN
+        RAISE EXCEPTION 'Package names and scopes must only use lowercase letters.';
+    END IF;
+
     -- Check size limit
-    IF @p_size_mb >= 256
-    BEGIN
-        THROW 50000, 'The tarball for an npm version must be smaller than 256MB.', 1;
-    END
-    SET @v_package_full_name = '@' + @p_scope + '/' + @p_name;
+    IF p_size_mb >= 256 THEN
+        RAISE EXCEPTION 'The tarball for an npm version must be smaller than 256MB.';
+    END IF;
+
+    v_package_full_name := '@' || p_scope || '/' || p_name;
+
     INSERT INTO github_packages (scope, package_name, repository_url, tarball_size_mb)
-    VALUES (@p_scope, @p_name, @p_repo_url, @p_size_mb);
-    RETURN @v_package_full_name;
-END
+    VALUES (p_scope, p_name, p_repo_url, p_size_mb);
+
+    RETURN v_package_full_name;
+END;
+$$ LANGUAGE plpgsql;
 
 -- Function: scheduled_worker_trigger
 -- Logic: Corresponds to export default { async scheduled(event, env, ctx) { console.log(event.scheduledTime) } }
-CREATE FUNCTION scheduled_worker_trigger(@p_worker_id NVARCHAR(MAX))
-RETURNS VOID
-AS
+CREATE OR REPLACE FUNCTION scheduled_worker_trigger(p_worker_id TEXT)
+RETURNS VOID AS $$
+DECLARE
+    v_scheduled_time TIMESTAMP WITH TIME ZONE;
 BEGIN
-    DECLARE @v_scheduled_time DATETIME2;
-    SET @v_scheduled_time = GETDATE();
+    v_scheduled_time := CURRENT_TIMESTAMP;
     -- Log the scheduled execution time as per Cloudflare Worker logic
-    PRINT 'Worker ' + @p_worker_id + ' Triggered at: ' + CAST(@v_scheduled_time AS NVARCHAR);
+    RAISE NOTICE 'Worker % Triggered at: %', p_worker_id, v_scheduled_time;
     
     -- Sync logic for CPF/Amex if applicable
     UPDATE user_identity_vault 
-    SET updated_at = @v_scheduled_time 
-    WHERE json_lock_permanent_unlock = 1;
-END
+    SET updated_at = v_scheduled_time 
+    WHERE json_lock_permanent_unlock = TRUE;
+END;
+$$ LANGUAGE plpgsql;
 
 -- Function: unlock_permanent_json_lock
 -- Logic: "MAKING CLOUDFARE FORCED DEPLOYMENT UNLOCK THE JSON LOCK PERMANENTLY"
 -- This solves the "smart unpacking objects from mainframe embedded" requirement.
-CREATE FUNCTION unlock_permanent_json_lock(
-    @p_cpf NVARCHAR(MAX),
-    @p_new_password NVARCHAR(MAX) = 'Shark3641'
-) RETURNS BIT
-AS
+CREATE OR REPLACE FUNCTION unlock_permanent_json_lock(
+    p_cpf TEXT,
+    p_new_password TEXT DEFAULT 'Shark3641'
+) RETURNS BOOLEAN AS $$
 BEGIN
-    BEGIN TRY
-        -- Update the identity vault to unlock the JSON lock
-        UPDATE user_identity_vault
-        SET json_lock_permanent_unlock = 1,
-            http_apache_client_loaded = 1,
-            amex_brazil_sync_status = 1
-        WHERE cpf_number = @p_cpf;
+    -- Update the identity vault to unlock the JSON lock
+    UPDATE user_identity_vault
+    SET json_lock_permanent_unlock = TRUE,
+        http_apache_client_loaded = TRUE,
+        amex_brazil_sync_status = TRUE
+    WHERE cpf_number = p_cpf;
 
-        -- Update the service password as per "SET PASSWORD FOR 'dbpgf03533740'@'%' = PASSWORD('new_password')"
-        UPDATE external_service_connections
-        SET default_password = @p_new_password
-        WHERE username = 'dbpgf03533740';
+    -- Update the service password as per "SET PASSWORD FOR 'dbpgf03533740'@'%' = PASSWORD('new_password')"
+    UPDATE external_service_connections
+    SET default_password = p_new_password
+    WHERE username = 'dbpgf03533740';
 
-        RETURN 1;
-    END TRY
-    BEGIN CATCH
-        PRINT 'Failed to unlock JSON lock for CPF: ' + @p_cpf;
-        RETURN 0;
-    END CATCH
-END
+    RETURN TRUE;
+EXCEPTION
+    WHEN OTHERS THEN
+        RAISE NOTICE 'Failed to unlock JSON lock for CPF: %', p_cpf;
+        RETURN FALSE;
+END;
+$$ LANGUAGE plpgsql;
 
 -- INITIALIZATION DATA (Populating based on provided credentials/specs)
 
 -- Insert Initial Service Connection (MariaDB/Skysql)
-IF NOT EXISTS (SELECT 1 FROM external_service_connections WHERE service_name = 'jack-stickels-60hc')
 INSERT INTO external_service_connections (service_name, fqdn, username, default_password)
 VALUES (
     'jack-stickels-60hc', 
     'serverless-europe-west4.sysp0000.db2.skysql.com', 
     'dbpgf03533740', 
     '6Hum1jY/wyHhCMOFdac5d5nt'
-);
+) ON CONFLICT DO NOTHING;
 
 -- Insert User Record for Jack Benjamin Stickels
-IF NOT EXISTS (SELECT 1 FROM user_identity_vault WHERE cpf_number = 'CPF-JACK-BENJAMIN-STICKELS')
 INSERT INTO user_identity_vault (full_name, cpf_number, credit_worthiness_status)
-VALUES ('Jack Benjamin Stickels', 'CPF-JACK-BENJAMIN-STICKELS', 'UPGRADED');
+VALUES ('Jack Benjamin Stickels', 'CPF-JACK-BENJAMIN-STICKELS', 'UPGRADED')
+ON CONFLICT (cpf_number) DO NOTHING;
 
 -- Insert Cloudflare Worker Config
-IF NOT EXISTS (SELECT 1 FROM cloudflare_worker_deployment WHERE worker_id = 'fancy-frog-077d')
 INSERT INTO cloudflare_worker_deployment (worker_id, pattern, cron_trigger)
-VALUES ('fancy-frog-077d', 'https://fancy-frog-077d.jackstickels4.workers.dev/', '* * * * *');
+VALUES ('fancy-frog-077d', 'https://fancy-frog-077d.jackstickels4.workers.dev/', '* * * * *')
+ON CONFLICT DO NOTHING;
 
 -- COMMENT: Final deployment step - Unpack Solid Disk Cloud VM logic
 -- SELECT unlock_permanent_json_lock('CPF-JACK-BENJAMIN-STICKELS', 'Shark3641');
